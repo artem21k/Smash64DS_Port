@@ -1,0 +1,142 @@
+
+name: Build Smash64DS
+
+on:
+  workflow_dispatch:
+    inputs:
+      baserom_url:
+        description: "Direct URL to your own NTSC-U v1.0 baserom.us.z64"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download base ROM
+        env:
+          BASEROM_URL: ${{ inputs.baserom_url }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:BASEROM_URL)) {
+            throw "A direct base ROM URL is required."
+          }
+          Write-Output "::add-mask::$env:BASEROM_URL"
+          $rom = "$env:RUNNER_TEMP\baserom.us.z64"
+          Invoke-WebRequest -Uri $env:BASEROM_URL -OutFile $rom
+          if (-not (Test-Path $rom -PathType Leaf)) {
+            throw "ROM download failed."
+          }
+          "BASEROM_PATH=$rom" >> $env:GITHUB_ENV
+
+      - name: Install devkitPro
+        run: |
+          $installer = "$env:RUNNER_TEMP\devkitProUpdater.exe"
+          Invoke-WebRequest `
+            "https://github.com/devkitPro/installer/releases/download/v3.0.3/devkitProUpdater-3.0.3.exe" `
+            -OutFile $installer
+          $process = Start-Process $installer -ArgumentList "/S" -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            throw "devkitPro installer failed: $($process.ExitCode)"
+          }
+          $root = "C:\devkitPro"
+          if (-not (Test-Path "$root\msys2\usr\bin\bash.exe")) {
+            throw "devkitPro MSYS2 was not found after installation."
+          }
+          "DEVKITPRO=$root" >> $env:GITHUB_ENV
+          "DEVKITARM=$root\devkitARM" >> $env:GITHUB_ENV
+          "$root\msys2\usr\bin" >> $env:GITHUB_PATH
+          "$root\devkitARM\bin" >> $env:GITHUB_PATH
+
+      - name: Install devkitPro packages
+        run: |
+          $bash = "$env:DEVKITPRO\msys2\usr\bin\bash.exe"
+          & $bash -lc "pacman -Syu --noconfirm"
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSYS2 package database update failed."
+          }
+          & $bash -lc "pacman -S --noconfirm --needed nds-dev git make"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not install nds-dev, git and make."
+          }
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up CMake
+        uses: lukka/get-cmake@latest
+
+      - name: Prepare pinned BattleShip and decomp sources
+        run: |
+          $pins = @{}
+          Get-Content DECOMP_PIN.txt | ForEach-Object {
+            $line = $_.Trim()
+            if ($line -and -not $line.StartsWith("#")) {
+              $parts = $line.Split("=", 2)
+              $pins[$parts[0]] = $parts[1]
+            }
+          }
+
+          $root = "$env:RUNNER_TEMP\BattleShip-main"
+          $decomp = Join-Path $root "decomp"
+
+          git clone --no-recurse-submodules $pins.BATTLESHIP_URL $root
+          if ($LASTEXITCODE -ne 0) { throw "BattleShip clone failed." }
+          git -C $root checkout --detach $pins.BATTLESHIP_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw "BattleShip checkout failed." }
+          git -C $root submodule update --init --recursive libultraship torch
+          if ($LASTEXITCODE -ne 0) { throw "BattleShip submodules failed." }
+
+          git clone --no-recurse-submodules $pins.DECOMP_URL $decomp
+          if ($LASTEXITCODE -ne 0) { throw "Decomp clone failed." }
+          git -C $decomp checkout --detach $pins.DECOMP_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw "Decomp checkout failed." }
+          git -C $decomp submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { throw "Decomp submodules failed." }
+
+          $patch = Join-Path $env:GITHUB_WORKSPACE $pins.DECOMP_PATCH
+          $actual = (Get-FileHash $patch -Algorithm SHA256).Hash
+          if ($actual -ne $pins.DECOMP_PATCH_SHA256) {
+            throw "Decomp patch hash mismatch."
+          }
+          git -C $decomp apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw "Decomp patch check failed." }
+          git -C $decomp apply $patch
+          if ($LASTEXITCODE -ne 0) { throw "Decomp patch failed." }
+
+          "BATTLESHIP_PATH=$root" >> $env:GITHUB_ENV
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r "$env:BATTLESHIP_PATH\decomp\tools\splat\requirements.txt"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Python dependency installation failed."
+          }
+
+      - name: Build Nintendo DS ROM
+        run: |
+          .\build.ps1 -Rom "$env:BASEROM_PATH" -DecompPath "$env:BATTLESHIP_PATH"
+
+      - name: Upload NDS artifact and build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smash64ds-${{ github.run_number }}
+          path: |
+            smash64ds.nds
+            builds/publish-build-logs/**
+          if-no-files-found: warn
+          retention-days: 7
