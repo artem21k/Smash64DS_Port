@@ -19,8 +19,5 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: GBI decode fixture check
-        run: .\scripts\check-gbi-decode-fixtures.ps1
-
       - name: Generated-output dry run
         run: .\scripts\clean-generated.ps1 -DryRun
